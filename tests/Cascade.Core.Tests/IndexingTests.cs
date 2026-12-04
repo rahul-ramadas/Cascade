@@ -49,7 +49,8 @@ public class IndexingTests
         {
             using var src = new MemoryMappedTextSource(path);
             var index = new LineIndex();
-            new LineIndexer(src, index, 0, 1, false).Run(null, CancellationToken.None);
+            RunHeldAtTheEndUntil(new LineIndexer(src, index, 0, 1, false), src.Length,
+                                 () => src.PrefetchedBytes == src.Length);
 
             Assert.Equal(expected, index.Count);
             var reader = new LineReader(src, new UTF8Encoding(false));
@@ -80,7 +81,7 @@ public class IndexingTests
             using var src = new MemoryMappedTextSource(path);
             var index = new LineIndex();
             var indexer = new LineIndexer(src, index, 0, 1, false);
-            indexer.Run(null, CancellationToken.None);
+            RunHeldAtTheEndUntil(indexer, src.Length, () => src.TouchedBytes == src.Length);
 
             Assert.Equal(expected, index.Count);
             Assert.Equal(src.Length, src.TouchedBytes);
@@ -134,6 +135,21 @@ public class IndexingTests
         text.Length--;   // no trailing newline, so the last line is a line of its own
         return Encoding.UTF8.GetBytes(text.ToString());
     }
+
+    /// <summary>Runs the scan, but holds it on its last chunk until <paramref name="caughtUp"/> - or for half a
+    /// minute, so that work ahead of the scan which has stopped happening fails the assertion after it rather
+    /// than hanging the run. The read-ahead and the touchers are cancelled the moment the scan ends, and
+    /// rightly: paging in a file that has already been read buys nothing. So asserting on how far they got was
+    /// a race the scan could win, and on a loaded runner it did - one nightly found the touchers stopped with
+    /// only the last band to go, 41,943,040 bytes of 41,943,043. Holding the scan open makes "they cover the
+    /// whole file" a question about the bands rather than about the scheduler.</summary>
+    private static void RunHeldAtTheEndUntil(LineIndexer indexer, long length, Func<bool> caughtUp)
+        => indexer.Run(p =>
+        {
+            if (p.Completed || indexer.ProcessedByteCount < length) return;
+            for (long giveUp = Environment.TickCount64 + 30_000; !caughtUp() && Environment.TickCount64 < giveUp;)
+                Thread.Sleep(1);
+        }, CancellationToken.None);
 
     [Fact]
     public void Just_a_newline_is_one_empty_line()
