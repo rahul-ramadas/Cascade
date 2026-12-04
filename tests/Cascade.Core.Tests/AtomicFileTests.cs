@@ -54,18 +54,22 @@ public class AtomicFileTests : IDisposable
         string large = new('b', 400_000);
         AtomicFile.WriteAllText(file, small);
 
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        // Until both sides have done enough of it to mean something, rather than for a fixed three seconds:
+        // that once ran out on a loaded runner before the writer had landed one pair of swaps. Half a minute
+        // is only there so a writer that really cannot get in fails rather than hangs.
+        const int Enough = 100;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         int writes = 0;
         var writer = new Thread(() =>
         {
             while (!stop.IsCancellationRequested)
             {
-                // A reader with the file open denies the swap; that is a failed write, not a torn one.
+                // A reader with the file open denies the swap; that is a failed write, not a torn one. Each
+                // one that lands is counted, and the file only moves on to the other version when it does.
                 try
                 {
-                    AtomicFile.WriteAllText(file, large);
-                    AtomicFile.WriteAllText(file, small);
-                    writes += 2;
+                    AtomicFile.WriteAllText(file, writes % 2 == 0 ? large : small);
+                    Interlocked.Increment(ref writes);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
@@ -76,16 +80,25 @@ public class AtomicFileTests : IDisposable
         var bad = new List<int>();
         while (!stop.IsCancellationRequested)
         {
-            string seen;
-            try { seen = File.ReadAllText(file); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-            reads++;
-            if (seen != small && seen != large) bad.Add(seen.Length);
+            try
+            {
+                string seen = File.ReadAllText(file);
+                reads++;
+                if (seen != small && seen != large) bad.Add(seen.Length);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+
+            if (reads >= Enough && Volatile.Read(ref writes) >= Enough) break;
+            // Shut for a moment between reads. Windows will not replace a file anybody has open, and a reader
+            // going straight back in held it nearly all the time - so whether the writer got in came down to
+            // the scheduler, and under load three seconds went by without it getting in twice running.
+            Thread.Sleep(1);
         }
+        stop.Cancel();
         writer.Join();
 
-        Assert.True(reads > 0, "the reader never managed to open the file");
-        Assert.True(writes > 0, "the writer never managed to swap a file in");
+        Assert.True(reads >= Enough, $"the reader only managed to open the file {reads} times");
+        Assert.True(writes >= Enough, $"the writer only managed to swap a file in {writes} times");
         Assert.Empty(bad);
     }
 }
