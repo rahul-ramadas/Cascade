@@ -33,12 +33,16 @@ internal static partial class Checks
             Thread.Sleep(25);
         }
         for (int i = 0; i < 6; i++) { Pump(); Thread.Sleep(20); }
+    }
 
-        static bool StillBeingTaken(string report)
-        {
-            try { return File.ReadAllText(report).Contains("still being taken", StringComparison.Ordinal); }
-            catch (IOException) { return true; }   // caught while it was being rewritten
-        }
+    /// <summary>Whether a report is still waiting on its dump. One caught while the watchdog is writing it
+    /// cannot be opened at all - Windows lets nobody read a file being written unless they agree to share it
+    /// with the writer, and File.ReadAllText does not - and that is the same answer: not finished yet. Read
+    /// unguarded, the first stall's wait failed outright on exactly that, three times in 210 runs on CI.</summary>
+    private static bool StillBeingTaken(string report)
+    {
+        try { return File.ReadAllText(report).Contains("still being taken", StringComparison.Ordinal); }
+        catch (IOException) { return true; }   // caught while it was being rewritten
     }
 
     /// <summary>The hang watchdog: it must stay out of the way until asked for, notice a UI thread that has
@@ -113,9 +117,7 @@ internal static partial class Checks
 
             // A dump of a process holding a large file takes a second or so to write, so the artefacts do
             // not all appear at once - the report says so until the dump is finished with.
-            for (int i = 0; i < 400 && Directory.GetFiles(dir, "cascade_hang_*.txt")
-                                                .All(f => File.ReadAllText(f).Contains("still being taken", StringComparison.Ordinal));
-                 i++)
+            for (int i = 0; i < 400 && Directory.GetFiles(dir, "cascade_hang_*.txt").All(StillBeingTaken); i++)
                 Thread.Sleep(25);
 
             string[] dumps = Directory.GetFiles(dir, "*.dmp");

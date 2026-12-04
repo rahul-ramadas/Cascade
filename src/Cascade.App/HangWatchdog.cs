@@ -387,9 +387,22 @@ internal sealed class HangWatchdog : IDisposable
         return new Health(GC.GetTotalPauseDuration(), GC.CollectionCount(2), faults, workingSet);
     }
 
+    /// <summary>Best-effort, but not at the first refusal. Whoever has the report open to read it shuts it to
+    /// writers until they close it - File.ReadAllText shares a file for reading only - so the rewrite saying
+    /// what became of the dump could lose to somebody merely looking, and the report would then say the dump
+    /// was "still being taken" for good. On CI it lost to the hang check polling for exactly that line: twice
+    /// in 210 runs the check sat out its whole wait for a report that was never going to change. A reader is
+    /// gone in a moment, and this is the watchdog's own thread rather than the window's, so it waits one out.
+    /// A second is far longer than anyone takes to read a page of text; past that the file is left as it is.</summary>
     private static void TryWrite(string path, string text)
     {
-        try { File.WriteAllText(path, text); } catch { /* best-effort: this is the diagnostic, not the app */ }
+        long giveUp = Environment.TickCount64 + 1000;
+        while (true)
+        {
+            try { File.WriteAllText(path, text); return; }
+            catch (IOException) when (Environment.TickCount64 < giveUp) { Thread.Sleep(20); }
+            catch { return; /* best-effort: this is the diagnostic, not the app */ }
+        }
     }
 
     private const uint MiniDumpWithDataSegs = 0x0001;
